@@ -83,6 +83,18 @@ Popularity defaults to uniform (no view-count metadata is read from a folder of 
 pass a real popularity signal into `Corpus(..., popularity=...)` directly if your dataset
 carries one, to get a non-trivial cold-start / demographic-prior effect.
 
+### Raw pixels for pixel-based agents (optional)
+
+A corpus directory may also carry a `pixels.npy` (float32 in `[0, 1]`, shape `(n, H, W)` or
+`(n, H, W, C)`, index-aligned). `Corpus.load` memory-maps it automatically and exposes
+`corpus.has_pixels`, `corpus.pixel_shape` and `corpus.pixels_by_row(row)`.
+
+Nothing in the environment or the recommender reads it: both stay on `embeddings`. It is
+there for agents whose encoder learns from the image itself, which matters when
+`embeddings` come from a pretrained model and the experiment also uses that same
+representation to evaluate diversity — reward and evaluation sharing a representation makes
+the comparison circular. An agent reads pixels only for the items it actually looks at.
+
 `--embedder` accepts `clip` (default, needs `open_clip_torch` or `transformers`+`torch`),
 `resnet` (needs `torchvision`), or `autoencoder` (a zero-extra-dependency PCA embedder that
 always works, useful without a deep-learning stack installed). If the requested embedder's

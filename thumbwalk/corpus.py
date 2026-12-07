@@ -23,6 +23,15 @@ relies on:
   term, mirroring Covington et al.'s use of demographic features when a
   user has no history. Defaults to uniform (``1.0`` for every item) when
   the dataset carries no real popularity signal.
+
+``pixels`` is optional and serves a different purpose: it is the raw
+thumbnail content, for agents whose encoder learns from the image itself
+instead of consuming ``embeddings`` (which, depending on how the corpus was
+preprocessed, may come from a pretrained model and thus share a
+representation with whatever the experiment uses to evaluate diversity).
+It is NOT used by the recommender or the environment, which stay on
+``embeddings``; only an agent reads it, and only for the items it actually
+looks at.
 """
 
 from __future__ import annotations
@@ -55,6 +64,11 @@ class Corpus:
     # Optional (default-filled in __post_init__ when not supplied): see module docstring.
     channels: Optional[list[str]] = None  # length n, index-aligned
     popularity: Optional[np.ndarray] = None  # non-negative float, shape (n,)
+    #: Optional raw thumbnails, float32 in [0, 1], shape (n, H, W) grayscale or
+    #: (n, H, W, C). Index-aligned. Read by pixel-based AGENTS only -- never by
+    #: the recommender or the environment. ``None`` when the corpus directory
+    #: carries no ``pixels.npy``.
+    pixels: Optional[np.ndarray] = None
 
     _nn_index: Optional[NearestNeighbors] = field(default=None, repr=False, compare=False)
     _id_to_row: dict[str, int] = field(init=False, repr=False, compare=False)
@@ -93,6 +107,13 @@ class Corpus:
             if np.any(self.popularity < 0):
                 raise ValueError("popularity must be non-negative")
 
+        if self.pixels is not None:
+            self.pixels = np.asarray(self.pixels, dtype=np.float32)
+            if self.pixels.shape[0] != n:
+                raise ValueError(
+                    f"pixels length {self.pixels.shape[0]} != n_items {n}"
+                )
+
         self._id_to_row = {item_id: row for row, item_id in enumerate(self.ids)}
         channel_rows: dict[str, list[int]] = {}
         for row, channel in enumerate(self.channels):
@@ -123,6 +144,11 @@ class Corpus:
         popularity_path = corpus_dir / "popularity.npy"
         popularity = np.load(popularity_path) if popularity_path.exists() else None
 
+        # Optional: raw thumbnails for pixel-based agents. Memory-mapped, so a
+        # large array costs nothing until an agent actually reads a row.
+        pixels_path = corpus_dir / "pixels.npy"
+        pixels = np.load(pixels_path, mmap_mode="r") if pixels_path.exists() else None
+
         return cls(
             embeddings=embeddings,
             ids=ids,
@@ -133,6 +159,7 @@ class Corpus:
             manifest=manifest,
             channels=channels,
             popularity=popularity,
+            pixels=pixels,
         )
 
     def save(self, corpus_dir: str | Path) -> None:
@@ -149,6 +176,8 @@ class Corpus:
         (corpus_dir / "manifest.json").write_text(json.dumps(self.manifest, indent=2))
         (corpus_dir / "channels.json").write_text(json.dumps(list(self.channels)))
         np.save(corpus_dir / "popularity.npy", self.popularity)
+        if self.pixels is not None:
+            np.save(corpus_dir / "pixels.npy", np.asarray(self.pixels))
 
     # -- basic accessors ----------------------------------------------------
 
@@ -180,6 +209,34 @@ class Corpus:
 
     def path_of_row(self, row: int) -> str:
         return self.paths[row]
+
+    # -- raw pixels (agent-side only) -----------------------------------------
+
+    @property
+    def has_pixels(self) -> bool:
+        return self.pixels is not None
+
+    @property
+    def pixel_shape(self) -> tuple[int, ...]:
+        """Shape of one thumbnail, e.g. ``(64, 64)``. Raises if unavailable."""
+        if self.pixels is None:
+            raise ValueError(
+                "this corpus carries no pixels (no pixels.npy in its directory)"
+            )
+        return tuple(int(d) for d in self.pixels.shape[1:])
+
+    def pixels_by_row(self, row: int) -> np.ndarray:
+        """Raw thumbnail for a row, float32 in ``[0, 1]``.
+
+        For agents that encode the image themselves instead of reading
+        ``embeddings``. Returns a materialized copy, since ``pixels`` may be
+        memory-mapped from disk.
+        """
+        if self.pixels is None:
+            raise ValueError(
+                "this corpus carries no pixels (no pixels.npy in its directory)"
+            )
+        return np.asarray(self.pixels[row], dtype=np.float32)
 
     # -- channels -------------------------------------------------------------
 

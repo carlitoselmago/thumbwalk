@@ -81,3 +81,44 @@ def test_rows_of_channel_groups_shared_channel() -> None:
     np.testing.assert_array_equal(corpus.rows_of_channel("a"), np.array([0, 2]))
     np.testing.assert_array_equal(corpus.rows_of_channel("b"), np.array([1, 3]))
     assert corpus.n_channels == 2
+
+
+def _tiny_corpus(pixels=None) -> Corpus:
+    return Corpus(
+        embeddings=np.random.default_rng(0).normal(size=(4, 4)).astype(np.float32),
+        ids=[f"item_{i}" for i in range(4)],
+        paths=[f"/fake/{i}.jpg" for i in range(4)],
+        kmeans_labels=np.zeros(4, dtype=int),
+        hdbscan_labels=np.zeros(4, dtype=int),
+        complexity={},
+        manifest={},
+        pixels=pixels,
+    )
+
+
+def test_pixels_are_optional_and_absent_by_default() -> None:
+    corpus = _tiny_corpus()
+    assert corpus.has_pixels is False
+    assert corpus.pixels is None
+    with np.testing.assert_raises(ValueError):
+        corpus.pixels_by_row(0)
+
+
+def test_pixels_round_trip_and_accessors(tmp_path) -> None:
+    pixels = np.linspace(0.0, 1.0, 4 * 8 * 8, dtype=np.float32).reshape(4, 8, 8)
+    corpus = _tiny_corpus(pixels=pixels)
+
+    assert corpus.has_pixels is True
+    assert corpus.pixel_shape == (8, 8)
+    np.testing.assert_allclose(corpus.pixels_by_row(2), pixels[2])
+
+    corpus.save(tmp_path)
+    assert (tmp_path / "pixels.npy").exists()
+    reloaded = Corpus.load(tmp_path)
+    assert reloaded.has_pixels is True
+    np.testing.assert_allclose(reloaded.pixels_by_row(2), pixels[2])
+
+
+def test_pixels_length_must_match_n_items() -> None:
+    with np.testing.assert_raises(ValueError):
+        _tiny_corpus(pixels=np.zeros((3, 8, 8), dtype=np.float32))
