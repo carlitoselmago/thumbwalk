@@ -229,14 +229,15 @@ class Corpus:
         """Raw thumbnail for a row, float32 in ``[0, 1]``.
 
         For agents that encode the image themselves instead of reading
-        ``embeddings``. Returns a materialized copy, since ``pixels`` may be
-        memory-mapped from disk.
+        ``embeddings``. Always a writable copy: ``pixels`` is normally
+        memory-mapped from disk, and a bare view of a mmap is read-only,
+        which torch rejects when wrapping it in a tensor.
         """
         if self.pixels is None:
             raise ValueError(
                 "this corpus carries no pixels (no pixels.npy in its directory)"
             )
-        return np.asarray(self.pixels[row], dtype=np.float32)
+        return np.array(self.pixels[row], dtype=np.float32, copy=True)
 
     # -- channels -------------------------------------------------------------
 
