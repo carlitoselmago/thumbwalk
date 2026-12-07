@@ -172,6 +172,20 @@ watching does, so it has a real opportunity cost instead of being free to spam.
   image paths and string ids are available in `info` for a renderer.
 - **Action** (`Discrete(5 * N)`): see table above.
 
+### Scrolling without acting
+
+`env.request_continuation()` serves the next lazy-loaded continuation slate for the *same*
+current video without taking a step: no action, no reward, no step count, no funnel
+suppression, but the abandoned page is recorded as impressions and the new items count
+against `max_suggestions`. It returns `(obs, exhausted)`, where `exhausted=True` means that
+budget is spent and the caller should end the episode as `truncated`.
+
+This exists for interfaces that reveal the slate **one suggestion at a time** (a cascade
+browsing model, where "not stopping on this thumbnail" just shows the next one and is not
+one of the viewer's decisions). Going through a negative-feedback action to get fresh
+suggestions instead would conflate "I don't want this" with "keep scrolling". Agents that
+work on the whole slate at once never need this method.
+
 ## Running the tests
 
 ```bash

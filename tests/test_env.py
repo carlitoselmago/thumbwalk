@@ -288,3 +288,109 @@ def test_start_history_makes_a_continuation_not_a_cold_start(synthetic_corpus: C
     continuation_slate = set(int(r) for r in obs["slate_ids"] if r != -1)
     assert continuation_slate <= set(int(r) for r in neighbor_rows) | {3}
     assert continuation_slate != cold_slate
+
+
+def test_request_continuation_serves_fresh_items_without_taking_a_step(
+    synthetic_corpus: Corpus,
+) -> None:
+    """Scrolling on is a transition, not a decision: new items, same video,
+    no step consumed, no suppression applied."""
+    config = ThumbwalkEnvConfig(
+        slate_size=5, k=5, horizon=50, exploration_slots=0, max_suggestions=25,
+    )
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    obs, info = env.reset(seed=0, options={"start_row": 0})
+    first_slate = set(int(r) for r in obs["slate_ids"] if r != -1)
+    video_before = int(obs["video_id"][0])
+
+    obs2, exhausted = env.request_continuation()
+
+    assert exhausted is False
+    second_slate = set(int(r) for r in obs2["slate_ids"] if r != -1)
+    assert first_slate.isdisjoint(second_slate)
+    assert int(obs2["video_id"][0]) == video_before
+    assert env._step_count == 0
+    assert len(env.funnel.suppressed_rows()) == 0
+
+
+def test_request_continuation_counts_against_max_suggestions(
+    synthetic_corpus: Corpus,
+) -> None:
+    config = ThumbwalkEnvConfig(
+        slate_size=5, k=5, horizon=50, exploration_slots=0, max_suggestions=15,
+    )
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    _, info = env.reset(seed=0, options={"start_row": 0})
+    assert info["suggestions_shown_since_watch"] == 5
+
+    for expected_count in (10, 15):
+        obs, exhausted = env.request_continuation()
+        assert exhausted is False
+        assert env._get_info(clicked_id=None, action=None, invalid=False, context=None)[
+            "suggestions_shown_since_watch"
+        ] == expected_count
+
+    # Budget spent: nothing new is served and the slate stays put.
+    slate_before = obs["slate_ids"].copy()
+    obs, exhausted = env.request_continuation()
+    assert exhausted is True
+    assert np.array_equal(obs["slate_ids"], slate_before)
+
+
+def test_request_continuation_does_not_consume_episode_horizon(
+    synthetic_corpus: Corpus,
+) -> None:
+    """``horizon`` counts decisions; scrolling is not one of them."""
+    config = ThumbwalkEnvConfig(
+        slate_size=5, k=5, horizon=1, exploration_slots=0, max_suggestions=25,
+    )
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    env.reset(seed=0, options={"start_row": 0})
+
+    for _ in range(3):
+        _, exhausted = env.request_continuation()
+        assert exhausted is False
+
+    # The episode's single decision is still available after all that scrolling.
+    _, _, terminated, truncated, _ = env.step(ACTION_WATCH_FULL * config.slate_size + 0)
+    assert terminated is False
+    assert truncated is True  # horizon == 1, reached by this first real step
+
+
+def test_request_continuation_records_impressions_of_the_abandoned_page(
+    synthetic_corpus: Corpus,
+) -> None:
+    """A page scrolled past was still shown and not watched, so it gets the
+    same Covington et al. demotion as a page acted on in ``step()``."""
+    config = ThumbwalkEnvConfig(
+        slate_size=5, k=5, horizon=50, exploration_slots=0, max_suggestions=25,
+    )
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    obs, _ = env.reset(seed=0, options={"start_row": 0})
+    abandoned = [int(r) for r in obs["slate_ids"] if r != -1]
+
+    assert all(env.funnel._shown_not_watched[row] == 0 for row in abandoned)
+    env.request_continuation()
+    assert all(env.funnel._shown_not_watched[row] == 1 for row in abandoned)
+
+
+def test_watching_after_scrolling_resets_the_suggestion_budget(
+    synthetic_corpus: Corpus,
+) -> None:
+    config = ThumbwalkEnvConfig(
+        slate_size=5, k=5, horizon=50, exploration_slots=0, max_suggestions=15,
+    )
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    env.reset(seed=0, options={"start_row": 0})
+
+    obs, exhausted = env.request_continuation()
+    assert exhausted is False
+
+    _, _, _, _, info = env.step(ACTION_WATCH_FULL * config.slate_size + 0)
+    assert int(info["history_length"]) == 1
+    assert info["suggestions_shown_since_watch"] == 5
+
+    # Fresh budget: two more scrolls fit again.
+    for _ in range(2):
+        _, exhausted = env.request_continuation()
+        assert exhausted is False

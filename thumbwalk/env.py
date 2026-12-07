@@ -50,6 +50,13 @@ always exactly 4 full slates of lazy-loaded suggestions before giving up,
 regardless of ``slate_size``. Once that many items have been shown and
 the viewer still hasn't watched anything, the episode ends as
 ``truncated`` (the simulated viewer gave up scrolling).
+
+The same continuation can also be requested explicitly, without taking a
+step, via :meth:`ThumbwalkEnv.request_continuation` -- for interfaces that
+reveal the slate one suggestion at a time, where "not stopping on this
+thumbnail" means "show me the next one" and is not one of the viewer's
+decisions. Scrolling on through that method applies no suppression, so it
+does not get confused with negative feedback.
 """
 
 from __future__ import annotations
@@ -170,6 +177,9 @@ class ThumbwalkEnv(gym.Env):
           exhausted) instead of jumping to an unrelated random item.
 
     Action (``Discrete(5 * N)``): see module docstring.
+
+    :meth:`request_continuation` serves the next continuation slate without
+    taking a step, for one-suggestion-at-a-time interfaces.
     """
 
     metadata = {"render_modes": []}
@@ -361,6 +371,53 @@ class ThumbwalkEnv(gym.Env):
         obs = self._get_obs()
         info = self._get_info(clicked_id=clicked_id, action=action, invalid=invalid, context=context)
         return obs, reward, terminated, truncated, info
+
+    def request_continuation(self) -> tuple[dict[str, np.ndarray], bool]:
+        """Serve the next lazy-loaded continuation slate for the SAME current
+        video, WITHOUT taking a step (no action, no reward, no step count).
+
+        Same scroll mechanic described in the module docstring, but as an
+        explicit request instead of only ever happening as a side effect of a
+        non-watch :meth:`step`. A wrapper that reveals the slate one suggestion
+        at a time (a cascade/sequential browsing interface, where "not stopping
+        on this thumbnail" simply shows the next one) needs some way to ask for
+        the next page once its cursor runs past the last item on screen. Going
+        through a negative-feedback action instead would conflate "I don't want
+        this" with "keep scrolling", and would apply funnel suppression the
+        viewer never asked for.
+
+        Semantics, mirroring what :meth:`step` does to the slate on a non-watch
+        action:
+
+        - The page being left behind is recorded as impressions (shown and not
+          watched, Covington et al. sec. 4.1) before being replaced, so every
+          slate that reaches the screen is demoted exactly once, whether it is
+          abandoned through here or acted on in :meth:`step`.
+        - The new slate excludes every row already shown since the last watch,
+          and the newly shown rows count against ``max_suggestions``.
+        - NO suppression is applied: scrolling past an item is not negative
+          feedback.
+        - ``reward_fn`` is NOT called and the step counter is NOT incremented.
+          This is a transition the environment performs on request, not one of
+          the episode's decisions, so it never consumes episode ``horizon``.
+
+        Returns ``(obs, exhausted)``. ``exhausted`` is ``True`` when this
+        current video's ``max_suggestions`` budget is already spent: no new
+        slate is served and the observation is unchanged. The caller should
+        then end the episode as ``truncated`` (the viewer gave up scrolling),
+        exactly like :meth:`step` does in that same situation -- NOT as
+        ``terminated``, which is reserved for the environment's own terminal
+        dynamics (an exhausted candidate pool).
+        """
+        if len(self._shown_rows_since_watch) >= self.max_suggestions:
+            return self._get_obs(), True
+
+        self.funnel.record_impressions(self._current_slate, None)
+        self._rebuild_slate(banned_rows=self._shown_rows_since_watch)
+        self._shown_rows_since_watch.update(
+            int(r) for r in self._current_slate if int(r) != -1
+        )
+        return self._get_obs(), False
 
     # -- helpers -------------------------------------------------------------
 
