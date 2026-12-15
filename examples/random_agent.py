@@ -5,9 +5,9 @@
     python examples/random_agent.py --corpus-dir corpus/  # a real preprocessed corpus
 
 This is a smoke test / usage example, not a baseline worth learning from: the
-agent samples actions uniformly at random from ``Discrete(5 * slate_size)``,
-so on average 3/5 of its actions watch a slate item (with one of three
-symbolic watch times) and 2/5 mark one with negative feedback ("Not Interested" or "Don't recommend channel"). 
+agent samples actions uniformly at random from ``Discrete(4 * slate_size)``,
+so on average 2/4 of its actions watch a slate item (with one of two
+symbolic watch times) and 2/4 mark one with negative feedback ("Not Interested" or "Don't recommend channel"). 
 Watch the printed trajectory to see the
 current video wander the k-NN/profile graph and the masked-item count grow as
 negative feedback accumulates.
@@ -81,11 +81,10 @@ def build_demo_corpus(seed: int = 0) -> Corpus:
 def describe_action(action: int, slate_size: int) -> str:
     action_type, position = divmod(action, slate_size)
     labels = {
-        0: "watch(abandon)",
-        1: "watch(half)",
-        2: "watch(full)",
-        3: "not_interested",
-        4: "no_channel",
+        0: "watch(half)",
+        1: "watch(full)",
+        2: "not_interested",
+        3: "no_channel",
     }
     return f"{labels[action_type]}(slate[{position}])"
 

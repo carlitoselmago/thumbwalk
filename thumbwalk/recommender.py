@@ -11,14 +11,23 @@ simulación"):
      fraction) in embedding space. With no history yet (cold start), falls
      back to popularity-weighted sampling — the stand-in for Covington et
      al.'s demographic priors for new users, and the source of the
-     episode's initial slate. Optimizes *recall*.
+     episode's initial slate. Optimizes *recall*. The two negative-feedback
+     suppressions already act HERE, not only at ranking: from a pool of
+     ``k * pool_multiplier`` nearest neighbors, the ``k`` candidates kept are
+     the best by affinity times feedback weight, so a suppressed channel or
+     neighborhood can drop out of the candidate set and let farther items
+     in. Applied only at ranking, a mark could at most reorder the same
+     ``k`` nearest items and never change what is reachable.
   2. **ranking** (:meth:`TwoStageFunnel.rank`): scores candidates by
      affinity to the profile and by popularity, demotes items that have
      been shown repeatedly without being watched (Covington et al., sec.
      4.1), and applies the two negative-feedback suppressions ("No me
      interesa" / "Don't recommend channel"). Optionally injects exploration
-     slots sampled from farther away (serendipity / freshness). Optimizes
-     *precision*.
+     slots sampled from farther away (serendipity / freshness), each at a
+     RANDOM position of the slate rather than at a fixed one: where a real
+     platform places such items is not public, and a fixed slot would let a
+     viewer find them by position alone, without looking at any thumbnail.
+     Optimizes *precision*.
 
 Unlike RecSim/SARDINE, this funnel is never trained — it is the fixed
 environment dynamics that the *viewer* (the RL agent, see
@@ -91,7 +100,9 @@ class TwoStageFunnel:
     and a per-channel weight for "Don't recommend channel" (suppresses every
     item sharing the marked item's channel), plus an impression counter
     used to demote items shown but never watched. All three state pieces
-    reset at the start of every episode via :meth:`reset_suppression`.
+    reset at the start of every episode via :meth:`reset_suppression`, unless
+    the env is reset with ``keep_suppression=True`` (see
+    :meth:`thumbwalk.env.ThumbwalkEnv.reset`).
     """
 
     def __init__(
@@ -115,6 +126,8 @@ class TwoStageFunnel:
         self.corpus = corpus
         self.k = k
         self.exploration_slots = exploration_slots
+        #: Slate positions of the exploration items in the last :meth:`rank`.
+        self.last_exploration_positions: list[int] = []
         self.pool_multiplier = pool_multiplier
         self.far_multiplier = far_multiplier
         self.history_window = history_window
@@ -156,15 +169,11 @@ class TwoStageFunnel:
 
     def suppressed_rows(self) -> np.ndarray:
         """Rows currently suppressed to any degree (item or channel weight < 1.0)."""
-        item_suppressed = self._item_weight < 1.0
-        if self._channel_weight:
-            suppressed_channels = {c for c, w in self._channel_weight.items() if w < 1.0}
-            channel_suppressed = np.array(
-                [self.corpus.channel_of_row(r) in suppressed_channels for r in range(len(self.corpus))]
-            )
-        else:
-            channel_suppressed = np.zeros(len(self.corpus), dtype=bool)
-        return np.where(item_suppressed | channel_suppressed)[0]
+        suppressed = self._item_weight < 1.0
+        for channel, weight in self._channel_weight.items():
+            if weight < 1.0:
+                suppressed[self.corpus.rows_of_channel(channel)] = True
+        return np.where(suppressed)[0]
 
     def apply_not_interested(self, item_row: int) -> None:
         """"Not interested": soft-suppress ``item_row``'s k-NN neighborhood.
@@ -213,12 +222,17 @@ class TwoStageFunnel:
             else:
                 self._shown_not_watched[row] += 1
 
-    def _weight_of(self, row: int) -> float:
+    def _feedback_weight_of(self, row: int) -> float:
+        """Weight from the two negative-feedback marks only (no impressions)."""
         channel = self.corpus.channel_of_row(row)
-        channel_w = self._channel_weight.get(channel, 1.0)
-        item_w = self._item_weight[row]
+        return self._channel_weight.get(channel, 1.0) * self._item_weight[row]
+
+    def _has_feedback(self) -> bool:
+        return bool(self._channel_weight) or bool((self._item_weight < 1.0).any())
+
+    def _weight_of(self, row: int) -> float:
         impression_w = self.impression_decay ** int(self._shown_not_watched[row])
-        return channel_w * item_w * impression_w
+        return self._feedback_weight_of(row) * impression_w
 
     # -- stage 1: candidate generation --------------------------------------
 
@@ -231,6 +245,12 @@ class TwoStageFunnel:
         falls back to popularity-weighted sampling — the demographic-prior
         stand-in from Covington et al., and the source of the episode's
         initial slate ("ancla del slate inicial").
+
+        Negative feedback already filters here (see module docstring): the
+        ``k`` rows kept from the ``k * pool_multiplier`` pool are the best by
+        affinity times :meth:`_feedback_weight_of`. Without any mark every
+        weight is 1 and this is exactly the ``k`` nearest neighbors. Impression
+        demotion stays a ranking-only signal (Covington et al., sec. 4.1).
         """
         k_pool = min(self.k * self.pool_multiplier, len(self.corpus) - 1)
         if k_pool <= 0:
@@ -238,14 +258,24 @@ class TwoStageFunnel:
 
         profile = profile_embedding(self.corpus, history, self.history_window)
         if profile is None:
+            weights = self.corpus.popularity
+            if self._has_feedback():
+                weights = np.asarray(weights, dtype=np.float64) * np.array(
+                    [self._feedback_weight_of(r) for r in range(len(self.corpus))]
+                )
             pool = self.corpus.sample_rows(
-                k_pool, rng=self.rng, exclude=set(banned_rows), weights=self.corpus.popularity
+                k_pool, rng=self.rng, exclude=set(banned_rows), weights=weights
             )
             return pool[: self.k]
 
         exclude = set(banned_rows) | {row for row, _ in history[-self.history_window:]}
         neighbor_rows, _ = self.corpus.kneighbors_of_vector(profile, k=k_pool, exclude=exclude)
-        return neighbor_rows[: self.k]
+        if len(neighbor_rows) == 0 or not self._has_feedback():
+            return neighbor_rows[: self.k]
+        affinity = self.scorer(profile, self.corpus.embeddings[neighbor_rows])
+        feedback = np.array([self._feedback_weight_of(int(r)) for r in neighbor_rows])
+        order = np.argsort(-(affinity * feedback), kind="stable")
+        return neighbor_rows[order][: self.k]
 
     # -- stage 2: ranking -----------------------------------------------------
 
@@ -254,10 +284,13 @@ class TwoStageFunnel:
 
         Score combines affinity to the viewing profile with popularity
         (``popularity_weight``), then multiplies by the suppression/
-        impression-demotion weight (:meth:`_weight_of`). Exploration slots
-        are appended at the end, sampled from a farther pool (serendipity/
-        freshness, as in Covington et al.'s churn). Missing slots (starved
-        funnel) are padded with ``-1``.
+        impression-demotion weight (:meth:`_weight_of`). Exploration items,
+        sampled from a farther pool (serendipity/freshness, as in Covington et
+        al.'s churn), are each inserted at a uniformly random position among
+        the real items, keeping the ranked items in their order; their final
+        positions are exposed as :attr:`last_exploration_positions` (for
+        diagnostics only, not part of any observation). Missing slots (starved
+        funnel) are padded with ``-1`` at the end.
         """
         n_explore = min(self.exploration_slots, n_slots)
         n_ranked = n_slots - n_explore
@@ -267,7 +300,12 @@ class TwoStageFunnel:
         used = set(int(r) for r in ranked) | {row for row, _ in history[-self.history_window:]}
         explore = self._sample_exploration(history, n_explore, exclude=used)
 
-        slate = np.concatenate([ranked, explore]).astype(int)
+        items = [(int(r), False) for r in ranked]
+        for row in explore:
+            items.insert(int(self.rng.integers(0, len(items) + 1)), (int(row), True))
+        self.last_exploration_positions = [i for i, (_, is_explore) in enumerate(items) if is_explore]
+
+        slate = np.array([row for row, _ in items], dtype=int)
         if len(slate) < n_slots:
             pad = np.full(n_slots - len(slate), -1, dtype=int)
             slate = np.concatenate([slate, pad])

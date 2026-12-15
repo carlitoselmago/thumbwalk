@@ -27,8 +27,9 @@ Covington, Adams & Sargin, *"Deep Neural Networks for YouTube Recommendations"* 
    users; this is also what anchors the episode's initial slate.
 2. **ranking** — scores candidates by profile affinity and popularity, demotes items that have
    been shown repeatedly without being watched (sec. 4.1 of Covington et al.), applies the two
-   negative-feedback suppressions below, and injects 1-2 exploration items sampled from
-   farther away (optimizes precision, adds serendipity/freshness).
+   negative-feedback suppressions below (which also filter stage 1), and injects 1-2 exploration items sampled from
+   farther away (optimizes precision, adds serendipity/freshness), each at a random slate position: where a real
+   platform puts them is not public, and a fixed slot would let a viewer find them by position alone.
 
 Two explicit negative-feedback actions follow Ricks & McCrosky, *"Does This Button Work?"*
 (2022), the only published measurement found of YouTube's own controls' effect:
@@ -39,7 +40,15 @@ Two explicit negative-feedback actions follow Ricks & McCrosky, *"Does This Butt
   (~43% drop, the more effective control, `channel_suppression_factor` default `0.57`).
 
 Both are multiplicative and floor-clamped (never reach exact zero), matching the report:
-neither control ever achieves full suppression.
+neither control ever achieves full suppression. They act on **candidate generation** too,
+not only on ranking: the `k` candidates are the best of a `k * pool_multiplier` nearest
+neighbor pool by affinity times feedback weight, so a suppressed channel or neighborhood can
+drop out of the candidates and let farther items in (applied only at ranking, a mark could
+just reorder the same `k` nearest items). Impression demotion stays ranking-only.
+
+Marks are cleared on `reset()`, except with `options={"keep_suppression": True}`: on
+YouTube they belong to the account, so a caller that restarts at the same video after the
+suggestions run out (a continuation, see `start_history`) should keep them.
 
 ## Package layout
 
@@ -154,16 +163,18 @@ engagement, regret, fairness...).
 
 ## Action space
 
-On every step the viewer takes exactly **one** decision among `Discrete(5 * slate_size)`
+On every step the viewer takes exactly **one** decision among `Discrete(4 * slate_size)`
 actions, encoding a slate position `k` and an action type `j` as `a = j * slate_size + k`:
 
 | `j` | Action | Changes current video? | Effect |
 |---|---|---|---|
-| 0 | watch, abandon | yes -> `slate[k]` | implicit signal, watch_fraction=0.0 |
-| 1 | watch, half | yes -> `slate[k]` | implicit signal, watch_fraction=0.5 |
-| 2 | watch, full | yes -> `slate[k]` | implicit signal, watch_fraction=1.0 |
-| 3 | "No me interesa" on `slate[k]` | no | suppresses `slate[k]`'s k-NN neighborhood |
-| 4 | "No recomendar canal" on `slate[k]` | no | suppresses `slate[k]`'s whole channel |
+| 0 | watch, half | yes -> `slate[k]` | implicit signal, watch_fraction=0.5 |
+| 1 | watch, full | yes -> `slate[k]` | implicit signal, watch_fraction=1.0 |
+| 2 | "No me interesa" on `slate[k]` | no | suppresses `slate[k]`'s k-NN neighborhood |
+| 3 | "No recomendar canal" on `slate[k]` | no | suppresses `slate[k]`'s whole channel |
+
+There is no "abandon" (0%) watch time: a 0% view would still become the current video and
+count as a watch while carrying no relevance signal, so it is not offered as an action.
 
 Watching and picking a watch-time fraction are a single step on purpose: between clicking a
 thumbnail and starting to watch, the agent gains no new observation (it already saw the
@@ -182,7 +193,7 @@ watching does, so it has a real opportunity cost instead of being free to spam.
   truncated for not picking anything, since `info`'s raw count isn't fed to a policy network).
   Only embeddings and integer ids are in the observation, so the env is fully usable headless;
   image paths and string ids are available in `info` for a renderer.
-- **Action** (`Discrete(5 * N)`): see table above.
+- **Action** (`Discrete(4 * N)`): see table above.
 
 ### Scrolling without acting
 
@@ -197,6 +208,14 @@ browsing model, where "not stopping on this thumbnail" just shows the next one a
 one of the viewer's decisions). Going through a negative-feedback action to get fresh
 suggestions instead would conflate "I don't want this" with "keep scrolling". Agents that
 work on the whole slate at once never need this method.
+
+### Marking several items, then watching one
+
+`env.apply_feedback(item_row, action_type)` records "Not interested" / "Don't recommend
+channel" on one item and changes nothing else: same slate on screen, no reward, no step
+count. Interfaces where the viewer decides on the **whole slate at once** call it once per
+marked item and then `env.step(...)` with the watch action, which builds the next slate with
+every mark already in effect.
 
 ## Running the tests
 

@@ -50,11 +50,31 @@ def test_rank_exploration_slot_can_come_from_outside_near_pool(synthetic_corpus:
     history = [(0, 1.0)]
     candidates = funnel.candidate_generation(history, set())
     slate = funnel.rank(history, candidates, n_slots=4)  # 3 ranked + 1 exploration
-    ranked_part = set(int(r) for r in slate[:3])
-    explore_part = int(slate[3])
+    (pos,) = funnel.last_exploration_positions
+    explore_part = int(slate[pos])
+    ranked_part = set(int(r) for i, r in enumerate(slate) if i != pos)
     # exploration slot is filled and structurally distinct from the ranked portion
     assert explore_part != -1
     assert explore_part not in ranked_part
+
+
+def test_rank_exploration_item_lands_at_random_positions_ranked_order_kept(
+    synthetic_corpus: Corpus,
+) -> None:
+    rng = np.random.default_rng(3)
+    funnel = TwoStageFunnel(synthetic_corpus, k=6, exploration_slots=1, rng=rng)
+    history = [(0, 1.0)]
+    candidates = funnel.candidate_generation(history, set())
+    ranked = [int(r) for r in funnel._rank_candidates(history, candidates)[:5]]
+    positions = set()
+    for _ in range(60):
+        slate = funnel.rank(history, candidates, n_slots=6)
+        (pos,) = funnel.last_exploration_positions
+        positions.add(pos)
+        # the ranked items keep their relative order around the inserted one
+        assert [int(r) for i, r in enumerate(slate) if i != pos] == ranked
+    # not pinned to one slot: over 60 slates it shows up in most of the 6 positions
+    assert len(positions) >= 4
 
 
 def test_not_interested_decays_item_weight_with_floor(synthetic_corpus: Corpus) -> None:
@@ -134,6 +154,30 @@ def test_no_channel_reduces_channel_representation_in_slate(synthetic_corpus: Co
     )
 
     assert after_count <= before_count
+
+
+def test_no_channel_acts_on_candidate_generation(synthetic_corpus: Corpus) -> None:
+    """A suppressed channel drops out of the CANDIDATES, letting farther rows
+    of the pool in; without marks the candidates are the plain k nearest."""
+    funnel = TwoStageFunnel(
+        synthetic_corpus, k=5, pool_multiplier=3,
+        channel_suppression_factor=0.01, channel_suppression_floor=0.01,
+    )
+    history = [(0, 1.0)]
+    before = [int(r) for r in funnel.candidate_generation(history, set())]
+    profile = profile_embedding(synthetic_corpus, history, history_window=50)
+    assert profile is not None
+    nearest, _ = synthetic_corpus.kneighbors_of_vector(profile, k=5, exclude={0})
+    assert before == [int(r) for r in nearest]
+
+    channel = synthetic_corpus.channel_of_row(before[0])
+    funnel.apply_no_channel(before[0])
+    after = [int(r) for r in funnel.candidate_generation(history, set())]
+    pool, _ = synthetic_corpus.kneighbors_of_vector(profile, k=15, exclude={0})
+    n_other_in_pool = sum(synthetic_corpus.channel_of_row(int(r)) != channel for r in pool)
+    n_other_after = sum(synthetic_corpus.channel_of_row(r) != channel for r in after)
+    assert n_other_after == min(5, n_other_in_pool)
+    assert set(after) <= set(int(r) for r in pool)
 
 
 def test_shown_not_watched_demotes_impression(synthetic_corpus: Corpus) -> None:

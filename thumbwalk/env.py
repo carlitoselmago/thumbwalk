@@ -9,22 +9,30 @@ non-learnable — it is part of the environment's dynamics, not the agent.
 The learnable agent is the VIEWER.
 
 Action space (TFM.md, cap. 3, "Entorno de simulación", Figura 3.1): on
-every step the viewer takes exactly ONE decision among ``5 * slate_size``
+every step the viewer takes exactly ONE decision among ``4 * slate_size``
 discrete actions, encoding a position ``k`` in the slate and a type ``j``:
 
-  - ``j = 0, 1, 2``: WATCH slate item ``k``, with one of three symbolic
-    watch times — abandon, half, full. The watched item becomes the new
-    current video/profile entry; the recommender uses the watch fraction
-    as an implicit relevance signal (Covington et al. 2016).
-  - ``j = 3``: "Not interested" on slate item ``k`` — explicit negative
+  - ``j = 0, 1``: WATCH slate item ``k``, with one of two symbolic watch
+    times — half, full. The watched item becomes the new current
+    video/profile entry; the recommender uses the watch fraction as an
+    implicit relevance signal (Covington et al. 2016). There is no
+    "abandon" (0%) watch time: a video watched for 0% would still count as
+    the new current video and as a watch while carrying no relevance signal
+    at all, so it is not offered as a separate action.
+  - ``j = 2``: "Not interested" on slate item ``k`` — explicit negative
     feedback. The current video does NOT change; the recommender
     down-weights items similar to ``k`` (~11% drop, Ricks & McCrosky 2022).
-  - ``j = 4``: "Don't recommend channel" on slate item ``k`` — explicit
+  - ``j = 3``: "Don't recommend channel" on slate item ``k`` — explicit
     negative feedback, channel-scoped. The current video does NOT change;
     the recommender down-weights ``k``'s whole channel (~43% drop).
 
-The action index is ``a = j * slate_size + k`` (``Discrete(5 * slate_size)``
-in Gymnasium): a single flat index covers the "5K acciones" from the TFM
+Both marks act on candidate generation as well as on ranking (see
+:mod:`thumbwalk.recommender`), so they change WHICH items are reachable, not
+only their order. They persist for the whole episode, and across a reset
+called with ``keep_suppression=True``.
+
+The action index is ``a = j * slate_size + k`` (``Discrete(4 * slate_size)``
+in Gymnasium): a single flat index covers the "4K acciones" from the TFM
 text rather than K clicks + K dislikes. Watching and choosing a watch time
 are taken in a single step on purpose (see TFM.md, cap. 3): between
 clicking a thumbnail and starting to watch, the agent gains no new
@@ -35,7 +43,7 @@ consumes one of the episode's fixed number of decisions, exactly like a
 watch action, so marking has a real opportunity cost.
 
 Lazy-loaded continuation slates (``ThumbwalkEnvConfig.max_suggestions``):
-whenever the viewer's action is NOT a watch (i.e. ``j = 3`` or ``j = 4``,
+whenever the viewer's action is NOT a watch (i.e. ``j = 2`` or ``j = 3``,
 a negative-feedback mark that leaves the current video unchanged), nothing
 was selected to play. Rather than reusing the same video/profile to produce
 an identical slate forever, the environment mimics YouTube's infinite-scroll
@@ -57,6 +65,12 @@ reveal the slate one suggestion at a time, where "not stopping on this
 thumbnail" means "show me the next one" and is not one of the viewer's
 decisions. Scrolling on through that method applies no suppression, so it
 does not get confused with negative feedback.
+
+Interfaces where the viewer decides on the whole slate at once (mark several
+items, watch one) use :meth:`ThumbwalkEnv.apply_feedback` for each mark --
+suppression only, the slate on screen is left untouched -- and then
+:meth:`ThumbwalkEnv.step` with the watch action, which builds the next slate
+with every mark already in effect.
 """
 
 from __future__ import annotations
@@ -71,16 +85,15 @@ from gymnasium import spaces
 from thumbwalk.corpus import Corpus
 from thumbwalk.recommender import HistoryEntry, Scorer, TwoStageFunnel
 
-#: Symbolic watch fractions for action types j=0,1,2 (abandon / half / full).
-WATCH_FRACTIONS: tuple[float, float, float] = (0.0, 0.5, 1.0)
+#: Symbolic watch fractions for action types j=0,1 (half / full).
+WATCH_FRACTIONS: tuple[float, float] = (0.5, 1.0)
 
-#: Action-type indices within one slate position's 5-way block.
-ACTION_WATCH_ABANDON = 0
-ACTION_WATCH_HALF = 1
-ACTION_WATCH_FULL = 2
-ACTION_NOT_INTERESTED = 3
-ACTION_NO_CHANNEL = 4
-N_ACTION_TYPES = 5
+#: Action-type indices within one slate position's 4-way block.
+ACTION_WATCH_HALF = 0
+ACTION_WATCH_FULL = 1
+ACTION_NOT_INTERESTED = 2
+ACTION_NO_CHANNEL = 3
+N_ACTION_TYPES = 4
 
 #: Called once per step with a context dict, must return a scalar reward.
 #: Context keys: video_id_before, action, action_type, position, clicked_id,
@@ -105,10 +118,10 @@ def _default_reward(context: dict[str, Any]) -> float:
 class ThumbwalkEnvConfig:
     """Configuration for :class:`ThumbwalkEnv`.
 
-    Action space is ``Discrete(5 * slate_size)``: ``a = j * slate_size + k``
+    Action space is ``Discrete(4 * slate_size)``: ``a = j * slate_size + k``
     with ``k`` the slate position (``0 .. slate_size-1``) and ``j`` the
-    action type (see module docstring: 0/1/2 = watch abandon/half/full,
-    3 = "Not interested", 4 = "Don't recommend channel").
+    action type (see module docstring: 0/1 = watch half/full,
+    2 = "Not interested", 3 = "Don't recommend channel").
 
     ``max_suggestions`` bounds the total number of individual suggested
     items (module docstring), not slates, shown for one current video before
@@ -172,11 +185,21 @@ class ThumbwalkEnv(gym.Env):
           a CONTINUATION reset instead of a cold start -- the slate is
           built from this history's profile embedding (an actual
           neighborhood), not from popularity. Suppression/impressions
-          still reset like any other new episode. Typical use: resuming
-          at the same video after giving up scrolling (``max_suggestions``
-          exhausted) instead of jumping to an unrelated random item.
+          still reset like any other new episode, unless ``keep_suppression``
+          is set. Typical use: resuming at the same video after giving up
+          scrolling (``max_suggestions`` exhausted) instead of jumping to an
+          unrelated random item.
+        - ``keep_suppression`` (bool, default ``False``): keep the
+          recommender's memory of the viewer's negative feedback ("Not
+          interested" / "Don't recommend channel" weights) and of the
+          impressions shown but not watched, instead of clearing them. On
+          YouTube these marks belong to the account, not to one scroll
+          session: running out of suggestions and coming back to the same
+          video does not undo them (Ricks & McCrosky 2022 measure their
+          effect over the following weeks). Without it, a mark would only
+          last until the current video's suggestions run out.
 
-    Action (``Discrete(5 * N)``): see module docstring.
+    Action (``Discrete(4 * N)``): see module docstring.
 
     :meth:`request_continuation` serves the next continuation slate without
     taking a step, for one-suggestion-at-a-time interfaces.
@@ -247,11 +270,12 @@ class ThumbwalkEnv(gym.Env):
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         super().reset(seed=seed if seed is not None else self.config.seed)
         self.funnel.rng = self.np_random
-        self.funnel.reset_suppression()
+        options = options or {}
+        if not options.get("keep_suppression", False):
+            self.funnel.reset_suppression()
         self._step_count = 0
         self._shown_rows_since_watch = set()
 
-        options = options or {}
         if "start_row" in options:
             self._current_video_row = int(options["start_row"])
         else:
@@ -270,7 +294,8 @@ class ThumbwalkEnv(gym.Env):
             # this history's profile embedding (i.e. an actual neighborhood
             # of whatever's in it), same as mid-episode, rather than from
             # cold-start popularity -- even though suppression/impressions
-            # above still reset like any other new episode. Typical use:
+            # above still reset like any other new episode (unless
+            # keep_suppression). Typical use:
             # resuming at the same video after giving up scrolling, instead
             # of jumping to an unrelated popularity-sampled random item.
             self._history = [(int(row), float(fraction)) for row, fraction in options["start_history"]]
@@ -299,7 +324,7 @@ class ThumbwalkEnv(gym.Env):
         video_before = self._current_video_row
         clicked_id: Optional[str] = None
         watch_fraction: Optional[float] = None
-        is_watch = action_type in (ACTION_WATCH_ABANDON, ACTION_WATCH_HALF, ACTION_WATCH_FULL)
+        is_watch = action_type in (ACTION_WATCH_HALF, ACTION_WATCH_FULL)
         is_not_interested = action_type == ACTION_NOT_INTERESTED
         is_no_channel = action_type == ACTION_NO_CHANNEL
 
@@ -418,6 +443,75 @@ class ThumbwalkEnv(gym.Env):
             int(r) for r in self._current_slate if int(r) != -1
         )
         return self._get_obs(), False
+
+    def mark_item(
+        self, item_row: int, action_type: int
+    ) -> tuple[dict[str, np.ndarray], bool]:
+        """Apply negative feedback to ONE item WITHOUT consuming a decision.
+
+        Same "free" mechanics as :meth:`request_continuation` (no
+        ``reward_fn`` call, no ``_step_count`` increment), plus the funnel
+        suppression a real feedback mark needs. Added so a sequential/
+        cascade interface (``curiosity_yt_agents/wrappers/cascade_scan.py``)
+        can let a viewer reject several different suggestions while
+        scrolling the SAME browsing session, instead of :meth:`step` being
+        the only way to mark one -- which forces a full decision (reward,
+        step count, brand-new page) after every single mark, as if
+        disliking one card were the same event as watching something. A
+        real viewer can tap "not interested" on more than one card without
+        the whole feed reloading like that.
+
+        ``action_type`` must be :data:`ACTION_NOT_INTERESTED` or
+        :data:`ACTION_NO_CHANNEL`; watching has no "free" variant -- picking
+        something to watch IS the one terminal decision of a scroll.
+
+        Still rebuilds the slate (mirrors :meth:`request_continuation`), so
+        a transition-based reward model downstream still sees a real state
+        change to score for this action; only the episode/decision
+        bookkeeping is skipped, not the environment's own response.
+
+        Returns ``(obs, exhausted)``, exactly like
+        :meth:`request_continuation`; the caller turns ``exhausted`` into
+        ``truncated``, never ``terminated``.
+        """
+        self.apply_feedback(item_row, action_type)
+
+        if len(self._shown_rows_since_watch) >= self.max_suggestions:
+            return self._get_obs(), True
+
+        self.funnel.record_impressions(self._current_slate, None)
+        self._rebuild_slate(banned_rows=self._shown_rows_since_watch)
+        self._shown_rows_since_watch.update(
+            int(r) for r in self._current_slate if int(r) != -1
+        )
+        return self._get_obs(), False
+
+    def apply_feedback(self, item_row: int, action_type: int) -> None:
+        """Record negative feedback on ONE item and change nothing else.
+
+        Only the recommender's suppression is applied ("Not interested" /
+        "Don't recommend channel", same effect as the corresponding
+        :meth:`step` action): the slate on screen stays exactly as it is, no
+        ``reward_fn`` call, no step count, no impressions. The marks take
+        effect the next time a slate is built.
+
+        For interfaces where the viewer decides on the WHOLE slate at once
+        (mark several items, then watch one): call this once per marked item,
+        then :meth:`step` with the watch action. Rebuilding the slate after
+        each mark (what :meth:`mark_item` does) would shift the items the
+        viewer is still deciding about.
+
+        ``action_type`` must be :data:`ACTION_NOT_INTERESTED` or
+        :data:`ACTION_NO_CHANNEL`.
+        """
+        if action_type == ACTION_NOT_INTERESTED:
+            self.funnel.apply_not_interested(item_row)
+        elif action_type == ACTION_NO_CHANNEL:
+            self.funnel.apply_no_channel(item_row)
+        else:
+            raise ValueError(
+                f"apply_feedback only accepts feedback action types, got {action_type}"
+            )
 
     # -- helpers -------------------------------------------------------------
 

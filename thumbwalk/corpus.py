@@ -71,6 +71,8 @@ class Corpus:
     pixels: Optional[np.ndarray] = None
 
     _nn_index: Optional[NearestNeighbors] = field(default=None, repr=False, compare=False)
+    #: Cached squared norms of ``embeddings`` for :meth:`kneighbors_of_vector`.
+    _sq_norms: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
     _id_to_row: dict[str, int] = field(init=False, repr=False, compare=False)
     _channel_to_rows: dict[str, np.ndarray] = field(init=False, repr=False, compare=False)
 
@@ -285,15 +287,35 @@ class Corpus:
         vector (e.g. a weighted average of recently watched items) rather
         than a single video. ``exclude`` optionally drops specific rows
         (e.g. the row the vector was itself computed from).
+
+        Exact brute-force euclidean search in numpy (ties broken by row
+        index): a float32 pass picks a few more candidates than needed, then
+        their distances are recomputed in float64 to order them, so near-ties
+        are resolved by the true distance rather than by rounding. Same
+        neighbors as a brute-force ``NearestNeighbors`` index (up to its own
+        float32 rounding on near-ties), but several times faster per single
+        query on a ~30k-item corpus: sklearn's per-call overhead dominates
+        when the environment asks for one neighborhood at a time, several
+        times per step.
         """
         exclude = exclude or set()
-        index = self.ensure_nn_index()
-        k_query = min(k + len(exclude) + 1, len(self))
-        distances, rows = index.kneighbors(
-            np.asarray(embedding, dtype=np.float32).reshape(1, -1), n_neighbors=k_query
-        )
-        rows, distances = rows[0], distances[0]
-        keep = np.array([r not in exclude for r in rows])
+        n = len(self)
+        k_query = min(k + len(exclude) + 1, n)
+        if self._sq_norms is None:
+            self._sq_norms = np.einsum("ij,ij->i", self.embeddings, self.embeddings)
+        sq_norms = self._sq_norms
+        x = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        approx = sq_norms - 2.0 * (self.embeddings @ x)
+        n_candidates = min(k_query + 32, n)
+        if n_candidates < n:
+            candidates = np.argpartition(approx, n_candidates - 1)[:n_candidates]
+        else:
+            candidates = np.arange(n)
+        diff = self.embeddings[candidates].astype(np.float64) - x.astype(np.float64)
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        order = np.lexsort((candidates, d2))[:k_query]
+        rows, distances = candidates[order], np.sqrt(d2[order])
+        keep = np.array([r not in exclude for r in rows], dtype=bool)
         return rows[keep][:k], distances[keep][:k]
 
     def sample_rows(

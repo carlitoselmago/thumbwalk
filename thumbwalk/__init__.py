@@ -15,7 +15,6 @@ from thumbwalk.click_model import ClickModel, DeterministicNearest, SoftmaxRelev
 from thumbwalk.env import (
     ACTION_NO_CHANNEL,
     ACTION_NOT_INTERESTED,
-    ACTION_WATCH_ABANDON,
     ACTION_WATCH_FULL,
     ACTION_WATCH_HALF,
     N_ACTION_TYPES,
@@ -39,7 +38,6 @@ __all__ = [
     "ThumbwalkEnvConfig",
     "WATCH_FRACTIONS",
     "N_ACTION_TYPES",
-    "ACTION_WATCH_ABANDON",
     "ACTION_WATCH_HALF",
     "ACTION_WATCH_FULL",
     "ACTION_NOT_INTERESTED",

@@ -7,8 +7,8 @@ from thumbwalk.corpus import Corpus
 from thumbwalk.env import (
     ACTION_NO_CHANNEL,
     ACTION_NOT_INTERESTED,
-    ACTION_WATCH_ABANDON,
     ACTION_WATCH_FULL,
+    ACTION_WATCH_HALF,
     N_ACTION_TYPES,
     ThumbwalkEnv,
     ThumbwalkEnvConfig,
@@ -105,7 +105,7 @@ def test_truncation_at_horizon(synthetic_corpus: Corpus) -> None:
 
     truncated = False
     for _ in range(3):
-        action = ACTION_WATCH_ABANDON * config.slate_size + 0
+        action = ACTION_WATCH_HALF * config.slate_size + 0
         _, _, _, truncated, _ = env.step(action)
     assert truncated is True
 
@@ -288,6 +288,52 @@ def test_start_history_makes_a_continuation_not_a_cold_start(synthetic_corpus: C
     continuation_slate = set(int(r) for r in obs["slate_ids"] if r != -1)
     assert continuation_slate <= set(int(r) for r in neighbor_rows) | {3}
     assert continuation_slate != cold_slate
+
+
+def test_keep_suppression_survives_a_continuation_reset(synthetic_corpus: Corpus) -> None:
+    """Marks are cleared by a plain reset, kept by ``keep_suppression=True``."""
+    config = ThumbwalkEnvConfig(slate_size=5, k=5, horizon=10, exploration_slots=0)
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    obs, _ = env.reset(seed=0, options={"start_row": 3, "start_history": [(3, 1.0)]})
+    env.step(ACTION_NO_CHANNEL * config.slate_size + 0)  # "Don't recommend channel" on position 0
+    marked = env.funnel.channel_weight
+    assert marked
+
+    continuation = {"start_row": 3, "start_history": [(3, 1.0)]}
+    env.reset(seed=1, options={**continuation, "keep_suppression": True})
+    assert env.funnel.channel_weight == marked
+
+    env.reset(seed=2, options=continuation)
+    assert env.funnel.channel_weight == {}
+
+
+def test_apply_feedback_suppresses_without_touching_the_slate(
+    synthetic_corpus: Corpus,
+) -> None:
+    """Marks for a whole-slate decision: suppression only, same slate on
+    screen, no step consumed; the next watch builds a slate with the marks
+    already in effect."""
+    config = ThumbwalkEnvConfig(slate_size=5, k=5, horizon=50, exploration_slots=0)
+    env = ThumbwalkEnv(synthetic_corpus, config)
+    obs, _ = env.reset(seed=0, options={"start_row": 0})
+    slate = obs["slate_ids"].copy()
+    rows = [int(r) for r in slate if r != -1]
+
+    env.apply_feedback(rows[1], ACTION_NOT_INTERESTED)
+    env.apply_feedback(rows[2], ACTION_NO_CHANNEL)
+
+    assert np.array_equal(env._get_obs()["slate_ids"], slate)
+    assert env._step_count == 0
+    suppressed = set(int(r) for r in env.funnel.suppressed_rows())
+    assert rows[1] in suppressed and rows[2] in suppressed
+    assert env.funnel.channel_weight
+
+    with pytest.raises(ValueError):
+        env.apply_feedback(rows[0], ACTION_WATCH_FULL)
+
+    _, _, _, _, info = env.step(ACTION_WATCH_FULL * config.slate_size + 0)
+    assert info["clicked_id"] == synthetic_corpus.id_at(rows[0])
+    assert env._step_count == 1
 
 
 def test_request_continuation_serves_fresh_items_without_taking_a_step(
