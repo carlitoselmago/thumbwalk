@@ -397,6 +397,14 @@ class ThumbwalkEnv(gym.Env):
         info = self._get_info(clicked_id=clicked_id, action=action, invalid=invalid, context=context)
         return obs, reward, terminated, truncated, info
 
+    @property
+    def history(self) -> list[HistoryEntry]:
+        """Copy of the watch history, ``[(row, watch_fraction), ...]``, oldest
+        first. Pass it as ``start_history`` to :meth:`reset` to resume at the
+        same video with the same profile (the recommender itself only uses
+        the last ``history_window`` entries)."""
+        return list(self._history)
+
     def request_continuation(self) -> tuple[dict[str, np.ndarray], bool]:
         """Serve the next lazy-loaded continuation slate for the SAME current
         video, WITHOUT taking a step (no action, no reward, no step count).
